@@ -26,6 +26,7 @@
 #include <ogc/dvdlow.h>
 #include <malloc.h>
 #include <string.h>
+#include <time.h>
 #include <gccore.h>
 #include <unistd.h>
 #include <di/di.h>
@@ -44,9 +45,76 @@ static int dvd_read_cmd(void* dst, u32 len, uint64_t offset);
 volatile u32* dvd = (volatile u32*) 0xCD806000;
 #else
 #include "drivecodes.h"
-char cached_bca[64] __attribute__((aligned(32)));
 volatile u32* dvd = (volatile u32*)0xCC006000;
 #endif
+static u8 cached_bca[64] __attribute__((aligned(32)));
+
+static char bca_char(u8 c)
+{
+	return c >= 0x20 && c < 0x7F ? c : '.';
+}
+
+typedef struct {
+	char plant[5];
+	u8 serial;
+	struct tm date;
+	u8 hour, minute;
+	u32 number;
+} bca_info;
+
+// return 0 if it looks wrong
+static int dvd_parse_bca(bca_info* info)
+{
+	const u8* b = cached_bca + 52;
+	int i;
+	for (i = 0; i < 12 && !b[i]; i++);
+	if (i == 12) {
+		return 0;
+	}
+	memset(info, 0, sizeof(bca_info));
+	for (i = 0; i < 4; i++) {
+		info->plant[i] = bca_char(b[i]);
+	}
+	info->serial = b[4];
+	info->date = (struct tm){ .tm_year = 100, .tm_mon = 0, .tm_mday = 1 + ((b[5] << 8) | b[6]) };
+	mktime(&info->date);
+	info->hour = b[7];
+	info->minute = b[8];
+	info->number = (b[9] << 16) | (b[10] << 8) | b[11];
+	return 1;
+}
+
+/*
+static void dvd_log_bca()
+{
+	const u8* b = cached_bca + 52;
+	bca_info info;
+	if (!dvd_parse_bca(&info)) {
+		print_gecko("BCA: no manufacturing info\r\n");
+		return;
+	}
+	print_gecko("BCA:\r\n");
+	print_gecko("- plant \"%s\"\r\n", info.plant);
+	print_gecko("- batch serial 0x%02X\r\n", info.serial);
+	print_gecko("- date %02X %02X (%04u-%02u-%02u)\r\n", b[5], b[6],
+		info.date.tm_year + 1900, info.date.tm_mon + 1, info.date.tm_mday);
+	print_gecko("- time %02X %02X (%02u:%02u)\r\n", b[7], b[8], info.hour, info.minute);
+	print_gecko("- disc number %02X %02X %02X (%u)\r\n", b[9], b[10], b[11], info.number);
+}*/
+
+// for the UI to show this info
+int dvd_bca_line(char* out)
+{
+	bca_info info;
+	if (!dvd_parse_bca(&info)) {
+		return 0;
+	}
+	sprintf(out, "BCA: %s  %02X  %04u-%02u-%02u  %02u:%02u  %u",
+		info.plant, info.serial,
+		info.date.tm_year + 1900, info.date.tm_mon + 1, info.date.tm_mday,
+		info.hour, info.minute, info.number);
+	return 1;
+}
 
 #ifdef HW_DOL
 void dvd_unlock()
@@ -562,6 +630,7 @@ int init_dvd() {
 	else {
 		if (known_drive) {
 			dvd_readmem_array(0x415460, cached_bca, 64);
+			//dvd_log_bca();
 		}
 		dvd_read_id();
 	}
@@ -580,6 +649,7 @@ int init_dvd() {
 	STACK_ALIGN(u8,id,32,32);
 	u32 error;
 
+	memset(cached_bca, 0, 64);
 	// enable GPIO for spin-up on drive reset (active low)
 	mask32(0x0D8000E0, 0x10, 0);
 	// assert DI reset (active low)
@@ -614,6 +684,19 @@ int init_dvd() {
 	}
 	dvd_read_id();
 
+	DCInvalidateRange(cached_bca, 64);
+	dvd[0] = 0x54;
+	dvd[2] = 0xDA000000;
+	dvd[5] = (u32)cached_bca & 0x1FFFFFFF;
+	dvd[6] = 0x40;
+	dvd[7] = 3;
+	while (dvd[7] & 1);
+	DCInvalidateRange(cached_bca, 64);
+	if (dvd[0] & 0x4) {
+		memset(cached_bca, 0, 64);
+	}
+	//dvd_log_bca();
+
 	return 0;
 #endif
 }
@@ -642,16 +725,7 @@ int dvd_read_id() {
 
 void dvd_read_bca(void* dst)
 {
-#ifdef HW_RVL
-	dvd[2] = 0xDA000000;
-	dvd[5] = (unsigned long)dst & 0x1FFFFFFF;
-	dvd[6] = 0x40;
-	dvd[7] = 3;
-	DCInvalidateRange(dst, 64);
-	while (dvd[7] & 1);
-#else
 	memcpy(dst, cached_bca, 64);
-#endif
 }
 
 

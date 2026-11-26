@@ -32,6 +32,7 @@
 #include "IPLFontWrite.h"
 #include "main.h"
 #include "verify.h"
+#include "gc_dvd.h"
 
 #include "backdrop_tpl.h"
 #include "backdrop.h"
@@ -540,6 +541,10 @@ void DrawProgressDetailed(int percent, char *message, int startMb, int endMb, ch
 	WriteFontStyled(x2 - 140, y2-24, txtbuffer, 0.75f, false, defaultColor);
 	
 	WriteFontStyled(x1 + 20, y2-72, calculateCheckSums ? "Calcs: CRC32/MD5/SHA-1" : "Calcs: CRC32", 0.75f, false, defaultColor);
+	if (dvd_bca_line(txtbuffer)) {
+		float scale = GetTextScaleToFitInWidth(txtbuffer, (int)((380 - (x1 + 20)) / 0.6f)) * 0.6f;
+		WriteFontStyled(x1 + 20, y2-46, txtbuffer, scale, false, defaultColor);
+	}
 	WriteFontStyled(x1 + 20, y2-24, errorPercent >= 0 ? "Press A to continue" : "Press B to cancel", 0.75f, false, defaultColor);
 	DrawDatInfo(discType);
 }
