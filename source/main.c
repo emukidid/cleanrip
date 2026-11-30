@@ -29,6 +29,11 @@
 #include <unistd.h>
 #include <malloc.h>
 #include <stdarg.h>
+#include <sys/stat.h>
+#include <dirent.h>
+#include <time.h>
+#include <sys/statvfs.h>
+#include <fat.h>
 #include <ogc/timesupp.h>
 #include <ogc/machine/processor.h>
 #include "FrameBufferMagic.h"
@@ -41,7 +46,6 @@
 #include "crc32.h"
 #include "sha1.h"
 #include "md5.h"
-#include <fat.h>
 #include "m2loader/m2loader.h"
 
 #define DEFAULT_FIFO_SIZE    (256*1024)//(64*1024) minimum
@@ -86,6 +90,7 @@ static int ignoreReadErrors = 0;
 static char gameName[32];
 static char internalName[512];
 static char mountPath[512];
+static char dumpPath[1024];
 static char wpadNeedScan = 0;
 static char padNeedScan = 0;
 int print_usb = 0;
@@ -96,7 +101,7 @@ u32 iosversion = -1;
 int verify_type_in_use = 0;
 GXRModeObj *vmode = NULL;
 u32 *xfb[2] = { NULL, NULL };
-int options_map[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+int options_map[8] = { 0, 0, 0, 0, CHUNK_MAX, 0, 0, 0 };
 int newProgressDisplay = 1;
 
 enum {
@@ -846,15 +851,6 @@ char *getDualLayerOption() {
 	return 0;
 }
 
-char *getNewFileOption() {
-	int opt = options_map[WII_NEWFILE];
-	if (opt == ASK_USER)
-		return "Yes";
-	else if (opt == AUTO_CHUNK)
-		return "No";
-	return 0;
-}
-
 char *getChunkSizeOption() {
 	int opt = options_map[WII_CHUNK_SIZE];
 	if (opt == CHUNK_1GB)
@@ -874,8 +870,6 @@ int getMaxPos(int option_pos) {
 		return DUAL_DELIM;
 	case WII_CHUNK_SIZE:
 		return CHUNK_DELIM;
-	case WII_NEWFILE:
-		return NEWFILE_DELIM;
 	}
 	return 0;
 }
@@ -909,8 +903,6 @@ static void get_settings(int disc_type) {
 			DrawSelectableButton(vmode->fbWidth - 220, 160 + (32 * 1), -1, 160 + (32 * 1) + 30, getDualLayerOption(), (!currentSettingPos) ? B_SELECTED : B_NOSELECT, -1);
 			WriteFont(80, 160 + (32 * 2), "Chunk Size");
 			DrawSelectableButton(vmode->fbWidth - 220, 160 + (32 * 2), -1, 160 + (32 * 2) + 30, getChunkSizeOption(), (currentSettingPos == 1) ? B_SELECTED : B_NOSELECT, -1);
-			WriteFont(80, 160 + (32 * 3), "New device per chunk");
-			DrawSelectableButton(vmode->fbWidth - 220, 160 + (32 * 3), -1, 160 + (32 * 3) + 30, getNewFileOption(), (currentSettingPos == 2) ? B_SELECTED : B_NOSELECT, -1);
 		}
 		WriteCentre(370,"Press  A  to continue");
 		DrawAButton(265,360);
@@ -938,108 +930,175 @@ static void get_settings(int disc_type) {
 	while(get_buttons_pressed() & PAD_BUTTON_B);
 }
 
-void prompt_new_file(FILE **fp, int chunk, int fs, int silent) {
-	// Close the file and unmount the fs
+static void create_dir(char *path) {
+	struct stat st;
+	if (mkdir(path, 0755) != 0
+		&& (errno != EEXIST || stat(path, &st) != 0 || !S_ISDIR(st.st_mode))) {
+		DrawFrameStart();
+		DrawEmptyBox(30, 180, vmode->fbWidth - 38, 350, COLOR_BLACK);
+		WriteCentre(230, "Failed to create directory:");
+		WriteCentre(255, path);
+		WriteCentre(315, "Exiting in 5 seconds");
+		DrawFrameFinish();
+		sleep(5);
+		exit(0);
+	}
+}
+
+static void sanitize_dir_name(char *name) {
+	for (int i = 0; name[i]; i++) {
+		if ((unsigned char)name[i] < 32 || strchr("/\\:*?\"<>|", name[i])) {
+			name[i] = '_';
+		}
+	}
+	size_t len = strlen(name);
+	while (len && (name[len-1] == ' ' || name[len-1] == '.')) {
+		name[--len] = 0;
+	}
+}
+
+static char *get_cleanrip_dir() {
+	static char path[600];
+	sprintf(path, "%scleanrip", &mountPath[0]);
+	create_dir(path);
+	strcat(path, "/");
+	return path;
+}
+
+static void empty_dir(const char *path) {
+	DIR *dir = opendir(path);
+	if (!dir) {
+		return;
+	}
+	char entryPath[1280];
+	struct dirent *ent;
+	while ((ent = readdir(dir)) != NULL) {
+		if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) {
+			continue;
+		}
+		snprintf(entryPath, sizeof(entryPath), "%s/%s", path, ent->d_name);
+		struct stat st;
+		// just files
+		if (stat(entryPath, &st) == 0 && !S_ISDIR(st.st_mode)) {
+			remove(entryPath);
+		}
+	}
+	closedir(dir);
+}
+
+static int path_exists(const char *path) {
+	struct stat st;
+	return stat(path, &st) == 0;
+}
+
+// Builds a dump folder name:
+//	redump/datel DAT match: "<DAT game name> [<game id>]"
+//	didn't match: "<internal name> [<game id>]"
+//  complete fallback: "[<game id>]"
+static void build_dump_dir_name(char *out, size_t outSize, const char *datName) {
+	char baseName[160];
+	strncpy(baseName, (datName && datName[0]) ? datName : &internalName[0], 128);
+	baseName[128] = '\0';
+	sanitize_dir_name(baseName);
+
+	if (baseName[0]) {
+		snprintf(out, outSize, "%s [%s]", baseName, &gameName[0]);
+	} else {
+		snprintf(out, outSize, "[%s]", &gameName[0]);
+	}
+}
+
+static void get_incomplete_dir(char *out, size_t outSize) {
+	snprintf(out, outSize, "%scleanrip/dumps/[%s] (incomplete)", &mountPath[0], &gameName[0]);
+}
+
+// Note: this isn't the final dump dir name, we rename at the end.
+static void create_dump_directory() {
+	if(selected_device_for_logs == TYPE_READONLY) {
+		return;
+	}
+
+	sprintf(&dumpPath[0], "%sdumps", get_cleanrip_dir());
+	create_dir(dumpPath);
+	get_incomplete_dir(dumpPath, sizeof(dumpPath));
+	create_dir(dumpPath);
+	empty_dir(dumpPath);
+	strcat(dumpPath, "/");
+}
+
+// Asks the user what to do when the final dump dir already exists
+static int prompt_dump_clash(const char *existing, const char *keepBothName) {
+	int overwrite = 0;
+	while ((get_buttons_pressed() & PAD_BUTTON_A));
+	while (1) {
+		DrawFrameStart();
+		int xlen = (vmode->fbWidth - 38) - 30;
+		DrawEmptyBox(30, 180, vmode->fbWidth - 38, 350, COLOR_BLACK);
+		WriteCentre(190, "This dump already exists:");
+		WriteFontStyled(320, 215, existing, GetTextScaleToFitInWidth(existing, xlen), true, defaultColor);
+		WriteCentre(250, "Keep both? Will save the new dump as:");
+		WriteFontStyled(320, 275, keepBothName, GetTextScaleToFitInWidth(keepBothName, xlen), true, defaultColor);
+		DrawSelectableButton((xlen/3), 310, -1, 340, "Overwrite", overwrite ? B_SELECTED : B_NOSELECT, -1);
+		DrawSelectableButton((vmode->fbWidth - 38) - (xlen/3) - 40, 310, -1, 340, "Keep both", !overwrite ? B_SELECTED : B_NOSELECT, -1);
+		DrawFrameFinish();
+		while (!(get_buttons_pressed() & (PAD_BUTTON_RIGHT | PAD_BUTTON_LEFT | PAD_BUTTON_A)));
+		u32 btns = get_buttons_pressed();
+		if (btns & (PAD_BUTTON_RIGHT | PAD_BUTTON_LEFT))
+			overwrite ^= 1;
+		if (btns & PAD_BUTTON_A)
+			break;
+		while ((get_buttons_pressed() & (PAD_BUTTON_RIGHT | PAD_BUTTON_LEFT | PAD_BUTTON_A)));
+	}
+	while ((get_buttons_pressed() & PAD_BUTTON_A));
+	return overwrite;
+}
+
+// Renames the in-progress dump folder to its final name
+static void finalize_dump_directory(const char *datName) {
+	if(selected_device_for_logs == TYPE_READONLY) {
+		return;
+	}
+
+	char dirName[200];
+	build_dump_dir_name(dirName, sizeof(dirName), datName);
+
+	char dumpsDir[700];
+	sprintf(dumpsDir, "%sdumps/", get_cleanrip_dir());
+
+	char srcPath[1024], dstPath[1000];
+	strcpy(srcPath, dumpPath);
+	srcPath[strlen(srcPath) - 1] = '\0';	// drop the trailing '/'
+	snprintf(dstPath, sizeof(dstPath), "%s%s", dumpsDir, dirName);
+
+	if (path_exists(dstPath)) {
+		char timeStr[32], keepBothName[240];
+		time_t curtime = time(NULL);
+		strftime(timeStr, sizeof(timeStr), "%Y-%m-%d_%H-%M-%S", localtime(&curtime));
+		snprintf(keepBothName, sizeof(keepBothName), "%s (%s)", dirName, timeStr);
+
+		if (prompt_dump_clash(dirName, keepBothName)) {
+			empty_dir(dstPath);
+			remove(dstPath);	// assuming you didn't drop sub-dirs in there for some reason.
+		} else {
+			snprintf(dstPath, sizeof(dstPath), "%s%s", dumpsDir, keepBothName);
+		}
+	}
+
+	if (rename(srcPath, dstPath) == 0) {
+		snprintf(dumpPath, sizeof(dumpPath), "%s/", dstPath);
+	} else {
+		DrawFrameStart();
+		DrawEmptyBox(30, 180, vmode->fbWidth - 38, 350, COLOR_BLACK);
+		WriteCentre(230, "Failed to rename dump folder, it was left at:");
+		WriteFontStyled(320, 255, srcPath, GetTextScaleToFitInWidth(srcPath, vmode->fbWidth - 68), true, defaultColor);
+		wait_press_A("to continue");
+	}
+}
+
+void open_next_chunk(FILE **fp, int chunk) {
 	fclose(*fp);
-	if(silent == ASK_USER) {
-		if (fs == TYPE_FAT) {
-			fatUnmount("fat:/");
-			if (selected_device == TYPE_SD) {
-				sdcard->shutdown(sdcard);
-			}
-#ifdef HW_DOL
-			else if (selected_device == TYPE_M2LOADER) {
-				m2loader->shutdown(m2loader);
-			}
-#else
-			else if (selected_device == TYPE_USB) {
-				usb->shutdown(usb);
-			}
-#endif
-		}
-		else if (fs == TYPE_NTFS) {
-			ntfsUnmount(mounts[0].name, true);
-			free(mounts);
-			if (selected_device == TYPE_SD) {
-				sdcard->shutdown(sdcard);
-			}
-#ifdef HW_DOL
-			else if (selected_device == TYPE_M2LOADER) {
-				m2loader->shutdown(m2loader);
-			}
-#else
-			else if (selected_device == TYPE_USB) {
-				usb->shutdown(usb);
-			}
-#endif
-		}
-		// Stop the disc if we're going to wait on the user
-		dvd_motor_off(0);
-	}
-
-	if(silent == ASK_USER) {
-		int ret = -1;
-		do {
-				DrawFrameStart();
-				DrawEmptyBox(30, 180, vmode->fbWidth - 38, 350, COLOR_BLACK);
-				WriteCentre(255, "Insert a device for the next chunk");
-				wait_press_A_exit_B(false);
-
-			if (fs == TYPE_FAT) {
-				int i = 0;
-				for (i = 0; i < 10; i++) {
-					switch (selected_device) {
-						case TYPE_SD:
-							ret = fatMountSimple("fat", sdcard);
-							break;
-#ifdef HW_DOL
-						case TYPE_M2LOADER:
-							ret = fatMountSimple("fat", m2loader);
-							break;
-#else
-						case TYPE_USB:
-							ret = fatMountSimple("fat", usb);
-							break;
-#endif
-					}
-					if (ret == 1) {
-						break;
-					}
-				}
-			}
-			else if (fs == TYPE_NTFS) {
-				int mountCount = 0;
-				if(selected_device == TYPE_SD) {
-					mountCount = ntfsMountDevice(sdcard, &mounts, NTFS_DEFAULT | NTFS_RECOVER);
-				}
-#ifdef HW_DOL
-				if(selected_device == TYPE_M2LOADER) {
-					mountCount = ntfsMountDevice(m2loader, &mounts, NTFS_DEFAULT | NTFS_RECOVER);
-				}
-#else
-				if(selected_device ==  TYPE_USB) {
-					mountCount = ntfsMountDevice(usb, &mounts, NTFS_DEFAULT | NTFS_RECOVER);
-				}
-#endif
-				if (mountCount && mountCount != -1) {
-					sprintf(&mountPath[0], "%s:/", mounts[0].name);
-					ret = 1;
-				} else {
-					ret = -1;
-				}
-			}
-			if (ret != 1) {
-				DrawFrameStart();
-				DrawEmptyBox(30, 180, vmode->fbWidth - 38, 350, COLOR_BLACK);
-				sprintf(txtbuffer, "Error Mounting Device [%08X]", ret);
-				WriteCentre(255, txtbuffer);
-				wait_press_A_exit_B(true);
-			}
-		} while (ret != 1);
-	}
-
 	*fp = NULL;
-	sprintf(txtbuffer, "%s%s.part%i.iso", &mountPath[0], &gameName[0], chunk);
+	sprintf(txtbuffer, "%s%s.part%i.iso", &dumpPath[0], &gameName[0], chunk);
 	remove(&txtbuffer[0]);
 	*fp = fopen(&txtbuffer[0], "wb");
 	if (*fp == NULL) {
@@ -1052,13 +1111,10 @@ void prompt_new_file(FILE **fp, int chunk, int fs, int silent) {
 		sleep(5);
 		exit(0);
 	}
-	if(silent == ASK_USER) {
-		init_dvd();
-	}
 }
 
 void dump_bca() {
-	sprintf(txtbuffer, "%s%s.bca", &mountPath[0], &gameName[0]);
+	sprintf(txtbuffer, "%s%s.bca", &dumpPath[0], &gameName[0]);
 	remove(&txtbuffer[0]);
 	FILE *fp = fopen(txtbuffer, "wb");
 	if (fp) {
@@ -1101,10 +1157,10 @@ void dump_info(char *md5, char *sha1, u32 crc32, int verified, u32 seconds, char
 	}
 
 	if (name != NULL) {
-		sprintf(txtbuffer, "%s%s-dumpinfo.txt", &mountPath[0], &name[0]);
+		sprintf(txtbuffer, "%s%s-dumpinfo.txt", &dumpPath[0], &name[0]);
 	}
 	else {
-		sprintf(txtbuffer, "%s%s-dumpinfo.txt", &mountPath[0], &gameName[0]);
+		sprintf(txtbuffer, "%s%s-dumpinfo.txt", &dumpPath[0], &gameName[0]);
 	}
 	
 	remove(&txtbuffer[0]);
@@ -1152,7 +1208,7 @@ char *getDiscTypeStr(int disc_type, bool isDualLayer) {
 #define MSG_COUNT 8
 #define THREAD_PRIO 128
 
-int dump_game(int disc_type, int fs) {
+int dump_game(int disc_type, int fs, u32 endLBA) {
 
 	isDumping = 1;
 	md5_state_t state;
@@ -1175,9 +1231,6 @@ int dump_game(int disc_type, int fs) {
 	// writer thread should have same priority so it can be yielded to
 	LWP_CreateThread(&writer, writer_thread, (void*)msgq, NULL, 0, THREAD_PRIO);
 
-	// Check if we will ask the user to insert a new device per chunk
-	int silent = options_map[WII_NEWFILE];
-
 	// The read size
 	u32 opt_read_size = READ_SIZE;
 #ifdef HW_DOL
@@ -1187,11 +1240,6 @@ int dump_game(int disc_type, int fs) {
 #endif
 
 	u32 startLBA = 0;
-	u32 endLBA = (disc_type == IS_NGC_DISC || disc_type == IS_DATEL_DISC) ? NGC_DISC_SIZE
-		: (options_map[WII_DUAL_LAYER] == AUTO_DETECT ? detect_duallayer_disc()
-			: (options_map[WII_DUAL_LAYER] == SINGLE_MINI ? WII_D1_SIZE
-				: (options_map[WII_DUAL_LAYER] == DUAL_LAYER ? WII_D9_SIZE
-					: WII_D5_SIZE)));
 
 	// Work out the chunk size
 	u32 chunk_size_wii = options_map[WII_CHUNK_SIZE];
@@ -1215,6 +1263,8 @@ int dump_game(int disc_type, int fs) {
 	if (disc_type == IS_NGC_DISC || disc_type == IS_DATEL_DISC || options_map[WII_DUAL_LAYER] == SINGLE_MINI) {
 		opt_chunk_size = NGC_DISC_SIZE;
 	}
+
+	create_dump_directory();
 
 	// Dump the BCA for Nintendo discs
 	if(selected_device_for_logs != TYPE_READONLY
@@ -1241,9 +1291,9 @@ int dump_game(int disc_type, int fs) {
 	FILE *fp = NULL;
 	if(selected_device != TYPE_READONLY) {
 		if (opt_chunk_size < endLBA) {
-			sprintf(txtbuffer, "%s%s.part0.iso", &mountPath[0], &gameName[0]);
+			sprintf(txtbuffer, "%s%s.part0.iso", &dumpPath[0], &gameName[0]);
 		} else {
-			sprintf(txtbuffer, "%s%s.iso", &mountPath[0], &gameName[0]);
+			sprintf(txtbuffer, "%s%s.iso", &dumpPath[0], &gameName[0]);
 		}
 		remove(&txtbuffer[0]);
 		fp = fopen(&txtbuffer[0], "wb");
@@ -1295,10 +1345,7 @@ int dump_game(int disc_type, int fs) {
 					LWP_YieldThread();
 
 				// open new file
-				u64 wait_begin = gettime();
-				prompt_new_file(&fp, chunk, fs, silent);
-				// pretend the wait didn't happen
-				startTime -= (gettime() - wait_begin);
+				open_next_chunk(&fp, chunk);
 
 				// set writing file
 				msg.command = MSG_SETFILE;
@@ -1442,19 +1489,12 @@ int dump_game(int disc_type, int fs) {
 		return 0;
 	}
 	else {
-		DrawFrameStart();
-		DrawProgressDetailed((int)((float)((float)startLBA/(float)endLBA)*100), "Finished", 
-						(int) (((u64) ((u64) startLBA << 11)) / (1024*1024)),
-						(int) (((u64) ((u64) endLBA << 11)) / (1024*1024)), discTypeStr, calcChecksums, disc_type, -1);
-		DrawEmptyBox (30,180, vmode->fbWidth-38, 350, COLOR_BLACK);
-		sprintf(txtbuffer,"Copy completed in %u mins. Press A",diff_sec(startTime, gettime())/60);
-		WriteCentre(190,txtbuffer);
-
+		u32 copyMins = diff_sec(startTime, gettime())/60;
 		int verified = 0;
 		char tempstr[32];
 
 		if ((disc_type == IS_DATEL_DISC)) {
-				dump_skips(&mountPath[0], crc100000);
+				dump_skips(&dumpPath[0], crc100000);
 		}
 		char md5sum[64];
 		char sha1sum[64];
@@ -1481,31 +1521,56 @@ int dump_game(int disc_type, int fs) {
 			if (opt_chunk_size < endLBA) {
 				for (int i = 0; i < chunk; i++) {
 					sprintf(tempstr, ".part%i.iso", i);
-					renameFile(&mountPath[0], &gameName[0], verify_get_name(0), &tempstr[0]);
+					renameFile(&dumpPath[0], &gameName[0], verify_get_name(0), &tempstr[0]);
 				}
 			}
 			else {
-				renameFile(&mountPath[0], &gameName[0], verify_get_name(0), ".iso");
+				renameFile(&dumpPath[0], &gameName[0], verify_get_name(0), ".iso");
 			}
-			renameFile(&mountPath[0], &gameName[0], verify_get_name(0), ".bca");
+			renameFile(&dumpPath[0], &gameName[0], verify_get_name(0), ".bca");
 
 			name = verify_get_name(0);
 		}
 		if ((disc_type == IS_DATEL_DISC)) {
 			verified = datel_findMD5Sum(&md5sum[0]);
 			if (verified) {
-				renameFile(&mountPath[0], &gameName[0], datel_get_name(0), ".iso");
-				renameFile(&mountPath[0], &gameName[0], datel_get_name(0), ".skp");
-				renameFile(&mountPath[0], &gameName[0], datel_get_name(0), ".bca");
+				renameFile(&dumpPath[0], &gameName[0], datel_get_name(0), ".iso");
+				renameFile(&dumpPath[0], &gameName[0], datel_get_name(0), ".skp");
+				renameFile(&dumpPath[0], &gameName[0], datel_get_name(0), ".bca");
 
 				name = datel_get_name(0);
 			}
 		}
+		char datName[256];
+		snprintf(datName, sizeof(datName), "%s", name ? name : "");
 		if(calcChecksums) {
 			dump_info(&md5sum[0], &sha1sum[0], crc32, verified, diff_sec(startTime, gettime()), name);
 			print_gecko("MD5: %s\r\n", verified ? "Verified OK" : "Not Verified ");
 
 		}
+		if(!calcChecksums) {
+			dump_info(NULL, NULL, crc32, verified, diff_sec(startTime, gettime()), NULL);
+		}
+		if ((disc_type == IS_DATEL_DISC) && !(verified)) {
+			dump_skips(&dumpPath[0], crc100000);
+			
+			char tempstr[32];
+			sprintf(tempstr, "datel_%08x", crc100000);
+			renameFile(&dumpPath[0], &gameName[0], &tempstr[0], ".iso");
+			renameFile(&dumpPath[0], &gameName[0], &tempstr[0], "-dumpinfo.txt");
+			renameFile(&dumpPath[0], &gameName[0], &tempstr[0], ".skp");
+			renameFile(&dumpPath[0], &gameName[0], &tempstr[0], ".bca");
+		}
+		// All files are written, rename the folder to its final name
+		finalize_dump_directory(datName);
+
+		DrawFrameStart();
+		DrawProgressDetailed((int)((float)((float)startLBA/(float)endLBA)*100), "Finished", 
+						(int) (((u64) ((u64) startLBA << 11)) / (1024*1024)),
+						(int) (((u64) ((u64) endLBA << 11)) / (1024*1024)), discTypeStr, calcChecksums, disc_type, -1);
+		DrawEmptyBox (30,180, vmode->fbWidth-38, 350, COLOR_BLACK);
+		sprintf(txtbuffer,"Copy completed in %u mins. Press A",copyMins);
+		WriteCentre(190,txtbuffer);
 		sprintf(txtbuffer, "%s: %s", (availableVerificationType != VERIFY_INTERNAL_CRC) ? "MD5" : "CRC32", verified ? "Verified OK" : "");
 		WriteCentre(230, txtbuffer);
 		if ((disc_type == IS_DATEL_DISC)) {
@@ -1520,23 +1585,126 @@ int dump_game(int disc_type, int fs) {
 			}
 		}
 		WriteCentre(280, &md5sum[0]);
-		if(!calcChecksums) {
-			dump_info(NULL, NULL, crc32, verified, diff_sec(startTime, gettime()), NULL);
-		}
-		if ((disc_type == IS_DATEL_DISC) && !(verified)) {
-			dump_skips(&mountPath[0], crc100000);
-			
-			char tempstr[32];
-			sprintf(tempstr, "datel_%08x", crc100000);
-			renameFile(&mountPath[0], &gameName[0], &tempstr[0], ".iso");
-			renameFile(&mountPath[0], &gameName[0], &tempstr[0], "-dumpinfo.txt");
-			renameFile(&mountPath[0], &gameName[0], &tempstr[0], ".skp");
-			renameFile(&mountPath[0], &gameName[0], &tempstr[0], ".bca");
-		}
 		dvd_motor_off(1);
 		wait_press_A_exit_B(false);
 	}
 	return 1;
+}
+
+static u32 get_disc_end_lba(int disc_type) {
+	if (disc_type == IS_NGC_DISC || disc_type == IS_DATEL_DISC) {
+		return NGC_DISC_SIZE;
+	}
+	switch (options_map[WII_DUAL_LAYER]) {
+		case AUTO_DETECT:	return detect_duallayer_disc();
+		case SINGLE_MINI:	return WII_D1_SIZE;
+		case DUAL_LAYER:	return WII_D9_SIZE;
+		default:			return WII_D5_SIZE;
+	}
+}
+
+static u64 dir_files_size(const char *path) {
+	u64 total = 0;
+	DIR *dir = opendir(path);
+	if (!dir) {
+		return 0;
+	}
+	char entryPath[1280];
+	struct dirent *ent;
+	while ((ent = readdir(dir)) != NULL) {
+		if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) {
+			continue;
+		}
+		snprintf(entryPath, sizeof(entryPath), "%s/%s", path, ent->d_name);
+		struct stat st;
+		if (stat(entryPath, &st) == 0 && !S_ISDIR(st.st_mode)) {
+			total += st.st_size;
+		}
+	}
+	closedir(dir);
+	return total;
+}
+
+// Checks the dump device has room for the whole disc
+static int check_free_space(u32 endLBA) {
+	if (selected_device == TYPE_READONLY) {
+		return 1;
+	}
+
+	struct statvfs sv;
+	if (statvfs(&mountPath[0], &sv) != 0) {
+		print_gecko("statvfs failed on %s, skipping free space check\r\n", &mountPath[0]);
+		return 1;
+	}
+	u64 blockSize = sv.f_frsize ? sv.f_frsize : sv.f_bsize;
+	u64 freeBytes = (u64)sv.f_bavail * blockSize;
+	// Leftovers from an earlier aborted dump of this disc get deleted first
+	char incompleteDir[1024];
+	get_incomplete_dir(incompleteDir, sizeof(incompleteDir));
+	freeBytes += dir_files_size(incompleteDir);
+	// ISO plus a little room for the BCA, info file, the dir, etc
+	u64 neededBytes = ((u64)endLBA << 11) + (256*1024);
+	print_gecko("Free space: %llu bytes, needed: %llu bytes\r\n", freeBytes, neededBytes);
+	if (freeBytes >= neededBytes) {
+		return 1;
+	}
+
+	char line[64];
+	sprintf(line, "Need %u MB, %u MB available",
+		(u32)((neededBytes + 1024*1024 - 1) / (1024*1024)), (u32)(freeBytes / (1024*1024)));
+	int goBack = 1;
+	while ((get_buttons_pressed() & PAD_BUTTON_A));
+	while (1) {
+		DrawFrameStart();
+		int xlen = (vmode->fbWidth - 38) - 30;
+		DrawEmptyBox(30, 180, vmode->fbWidth - 38, 350, COLOR_BLACK);
+		WriteCentre(205, "Not enough free space on the device");
+		WriteCentre(230, line);
+		WriteCentre(255, "Return to device selection or exit?");
+		DrawSelectableButton((xlen/3), 310, -1, 340, "Return", goBack ? B_SELECTED : B_NOSELECT, -1);
+		DrawSelectableButton((vmode->fbWidth - 38) - (xlen/3), 310, -1, 340, "Exit", !goBack ? B_SELECTED : B_NOSELECT, -1);
+		DrawFrameFinish();
+		while (!(get_buttons_pressed() & (PAD_BUTTON_RIGHT | PAD_BUTTON_LEFT | PAD_BUTTON_A)));
+		u32 btns = get_buttons_pressed();
+		if (btns & (PAD_BUTTON_RIGHT | PAD_BUTTON_LEFT))
+			goBack ^= 1;
+		if (btns & PAD_BUTTON_A)
+			break;
+		while ((get_buttons_pressed() & (PAD_BUTTON_RIGHT | PAD_BUTTON_LEFT | PAD_BUTTON_A)));
+	}
+	while ((get_buttons_pressed() & PAD_BUTTON_A));
+	if (!goBack) {
+		print_gecko("Exit\r\n");
+		exit(0);
+	}
+	return 0;
+}
+
+static void unmount_device(int fs) {
+	int device = selected_device_for_logs;
+	if (device == TYPE_READONLY) {
+		return;
+	}
+	if (fs == TYPE_FAT) {
+		fatUnmount("fat:/");
+	}
+	else if (fs == TYPE_NTFS) {
+		ntfsUnmount(mounts[0].name, true);
+		free(mounts);
+		mounts = NULL;
+	}
+	if (device == TYPE_SD) {
+		sdcard->shutdown(sdcard);
+	}
+#ifdef HW_DOL
+	else if (device == TYPE_M2LOADER) {
+		m2loader->shutdown(m2loader);
+	}
+#else
+	else if (device == TYPE_USB) {
+		usb->shutdown(usb);
+	}
+#endif
 }
 
 int main(int argc, char **argv) {
@@ -1569,9 +1737,12 @@ int main(int argc, char **argv) {
 									"(Enabling will add about 3 minutes)");
 
 	int reuseSettings = NOT_ASKED;
+	int forceDeviceSelect = 0;
+	int fs = 0;
 	while (1) {
-		int fs = 0, ret = 0;
-		if(reuseSettings == NOT_ASKED || reuseSettings == ANSWER_NO) {
+		int ret = 0;
+		if(reuseSettings == NOT_ASKED || reuseSettings == ANSWER_NO || forceDeviceSelect) {
+			forceDeviceSelect = 0;
 			select_device_type(&selected_device, false);
 			if (selected_device != TYPE_READONLY) {
 				fs = filesystem_type();
@@ -1596,13 +1767,13 @@ int main(int argc, char **argv) {
 
 		if(selected_device_for_logs != TYPE_READONLY && calcChecksums) {
 			// Try to load up redump.org dat files
-			verify_init(&mountPath[0]);
+			verify_init(get_cleanrip_dir());
 #ifdef HW_RVL
 			// Ask the user if they want to download new ones
-			verify_download(&mountPath[0]);
+			verify_download(get_cleanrip_dir());
 
 			// User might've got some new files.
-			verify_init(&mountPath[0]);
+			verify_init(get_cleanrip_dir());
 #endif
 		}
 
@@ -1627,10 +1798,10 @@ int main(int argc, char **argv) {
 			if(selected_device != TYPE_READONLY && DrawYesNoDialog("Is this a unlicensed datel disc?",
 								 "(Will attempt auto-detect if no)")) {
 				disc_type = IS_DATEL_DISC;
-				datel_init(&mountPath[0]);
+				datel_init(get_cleanrip_dir());
 #ifdef HW_RVL
-				datel_download(&mountPath[0]);
-				datel_init(&mountPath[0]);
+				datel_download(get_cleanrip_dir());
+				datel_init(get_cleanrip_dir());
 #endif
 				calcChecksums = 1;
 			}
@@ -1648,8 +1819,16 @@ int main(int argc, char **argv) {
 			}
 		}
 
+		// Make sure the whole disc fits on the selected device before starting
+		u32 endLBA = get_disc_end_lba(disc_type);
+		if (!check_free_space(endLBA)) {
+			unmount_device(fs);
+			forceDeviceSelect = 1;
+			continue;
+		}
+
 		verify_type_in_use = verify_is_available(disc_type);
-		ret = dump_game(disc_type, fs);
+		ret = dump_game(disc_type, fs, endLBA);
 		isDumping = 0;
 		verify_type_in_use = 0;
 		dumpCounter += (ret ? 1 : 0);

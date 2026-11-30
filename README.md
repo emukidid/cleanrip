@@ -13,10 +13,14 @@ If you have any questions about CleanRip, please make a new [discussion](https:/
 * Redump.info Rip Verification (via gc-forever.com copies and embedded CRC lists)
 * Dump NR discs on GameCube
 
+Redump/Datel DAT files (`gc.dat`, `wii.dat`, `datel.dat`) are read from / downloaded to `/cleanrip/` on the selected device.
+
+Disc dumps, BCA files and verification logs are saved to `/cleanrip/dumps/<game name> [<game ID>]/`. While dumping, data will go to `/cleanrip/dumps/[<game ID>] (incomplete)/` temporarily,and will be renamed when the dump completes: to the redump/Datel DAT name if the hash matched, otherwise to the disc's internal name, or just `[<game ID>]` if there is no usable name. 
+
 # Requirements
 * Wii (or GC)
 * Wii/GC Controller
-* USB or SD storage device (>1.35GB free space)
+* USB or SD storage device with enough space for a disc dump (1.35GB to 8GB)
 * A method of booting homebrew (Homebrew Channel for Wii, Swiss for GameCube)
 
 # Build

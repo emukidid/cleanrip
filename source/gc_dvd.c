@@ -109,7 +109,7 @@ int dvd_bca_line(char* out)
 	if (!dvd_parse_bca(&info)) {
 		return 0;
 	}
-	sprintf(out, "BCA: %s  %02X  %04u-%02u-%02u  %02u:%02u  %u",
+	sprintf(out, "BCA info: pressed at plant \"%s\", serial %02X on %04u-%02u-%02u %02u:%02u. Disc number: %u",
 		info.plant, info.serial,
 		info.date.tm_year + 1900, info.date.tm_mon + 1, info.date.tm_mday,
 		info.hour, info.minute, info.number);
