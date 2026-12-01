@@ -768,8 +768,8 @@ void select_device_type(int* select_ptr, bool logDevice) {
 		DrawSelectableButton(225, 310, -1, 340, "M.2 Loader",
 				(*select_ptr == TYPE_M2LOADER) ? B_SELECTED : B_NOSELECT, -1);
 		if(*select_ptr == TYPE_SD) {
-			WriteFontStyled(320, 370, "SD Cards are supported via devices such as:", 0.65f, true, defaultColor);
-			WriteFontStyled(320, 390, "SD Gecko, SD2SP2, GC2SD, FlipperMCE / GCMCE", 0.65f, true, defaultColor);
+			WriteFontStyled(320, logDevice ? 410 : 370, "SD Cards are supported via devices such as:", 0.65f, true, defaultColor);
+			WriteFontStyled(320, logDevice ? 430 : 390, "SD Gecko, SD2SP2, GC2SD, FlipperMCE / GCMCE", 0.65f, true, defaultColor);
 		}
 #endif
 #ifdef HW_RVL
